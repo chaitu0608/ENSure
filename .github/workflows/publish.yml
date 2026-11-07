@@ -1,5 +1,12 @@
 # Publish the static demo in site/ to IPFS (Pinata) and point preview.ensure.eth at it.
 # Runs only on pushes to main (and manual dispatch). Fork pull requests never receive secrets.
+#
+# Trust split:
+#   checks  — full test suite, no secrets.
+#   build   — builds the untrusted site source with no secrets and uploads the output.
+#   publish — never runs repository build scripts; only pins the uploaded output and writes
+#             the preview name with the preview-only CI key. Owner/recovery keys never enter CI,
+#             and the CI key has no production resolver rights (checked by the public verifier).
 name: publish-preview
 
 on:
@@ -15,8 +22,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  checks:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: checks
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -37,8 +48,46 @@ jobs:
       - name: Install
         run: corepack pnpm install --frozen-lockfile
 
-      - name: Build demo site
+      - name: Build demo site (no secrets in this job)
         run: corepack pnpm --filter @ensure/site build
+
+      - name: Upload site output
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-dist
+          path: site/dist
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    # Create a "preview" environment in repository settings to require reviewers or restrict branches.
+    environment: preview
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install (lifecycle scripts disabled)
+        run: corepack pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Download site output
+        uses: actions/download-artifact@v4
+        with:
+          name: site-dist
+          path: site/dist
 
       - name: Pin site and set preview
         env:

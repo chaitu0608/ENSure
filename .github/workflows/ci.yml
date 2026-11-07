@@ -1,0 +1,50 @@
+# Checks every change. No secrets are used; safe for pull requests from forks.
+# Pushes to main run it through publish.yml, so a preview is only published from a commit that passes.
+name: ci
+
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Setup Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+
+      - name: Install
+        run: corepack pnpm install --frozen-lockfile
+
+      - name: Contracts (build + tests)
+        working-directory: contracts
+        run: |
+          forge build
+          forge test
+
+      - name: Typecheck (root workspace)
+        run: corepack pnpm typecheck
+
+      - name: Typecheck and build web
+        run: corepack pnpm --filter @ensure/web build
+
+      - name: Unit tests (includes ABI check against the compiled controller)
+        run: corepack pnpm test

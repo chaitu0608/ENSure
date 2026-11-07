@@ -21,8 +21,25 @@ server/publisher shortcut, upgrade/admin function or arbitrary-call method.
 ## Typed signatures
 
 Domain: `name = ENSureReleaseController`, `version = 2`, live `chainId`,
-`verifyingContract = controller`. Only 65-byte EOA signatures, `v = 27/28`, nonzero
-recovered signer and low `s` are accepted. V1 approval signatures cannot be reused.
+`verifyingContract = controller`. V1 approval signatures cannot be reused.
+
+- **EOA owner:** only 65-byte signatures, `v = 27/28`, nonzero recovered signer and
+  low `s` are accepted.
+- **Contract owner (for example a Safe):** the controller calls the owner's ERC-1271
+  `isValidSignature(digest, signature)` with the exact EIP-712 digest and requires
+  `0x1626ba7e`. Any other return value, a revert or wrong return length is rejected.
+  The Safe must also be `msg.sender` (it executes the call itself), so the "owner signs
+  and submits" rule is unchanged. A Safe can approve by collecting owner signatures,
+  or by marking the digest as signed (Safe message signing or `SignMessageLib`) and
+  passing an empty signature. The proof stored on chain contains whatever signature
+  bytes were submitted; the public verifier re-runs the same ERC-1271 check.
+
+The TypeScript definitions shared by the web app, tools and Arkiv adapter live in
+`core/src/release-controller.ts` (ABI, typed data, proof codec, release ID) and
+`core/src/release-verify.ts` (independent verification). Cross-language vectors in
+`test_crossLanguageVectors` and `core/test/release-controller.test.ts` pin the
+Promote/Rollback digests and release ID; a Vitest check compares the shared ABI with
+the compiled Foundry artifact.
 
 Exact EIP-712 primary type strings:
 
@@ -170,7 +187,9 @@ ENSURE_FORK_RPC_URL=<Sepolia-RPC> forge test --match-contract ENSureReleaseContr
 pnpm test
 ```
 
-Tests use EOA test fixtures and role-enforcing delegatecall resolver mocks, final-
+Tests use EOA and ERC-1271 contract-owner fixtures (honest signer, pre-approved
+digest with empty signature, wrong signer, wrong magic value, reverting wallet,
+signer EOA trying to submit directly, Safe-owned rollback) and role-enforcing delegatecall resolver mocks, final-
 setter failure, silent dropped writes, callback reentry, independently constructed
 typed digests, owner rotation, all requested permission/state paths and a 256-run
 sequence fuzz test. The optional fork test is **skipped** without its explicit RPC
@@ -185,8 +204,8 @@ Do not assume the test baseline (5) is current production state.
 
 ## Explicit limitations
 
-Unaudited hackathon implementation; not production-ready. No ERC-1271/Safe signing,
-full ancestry/registration-generation/proxy-provenance proof, ownership-transfer
+Unaudited hackathon implementation; not production-ready. ERC-1271 support has been
+tested against a Safe-shaped mock, not a deployed Safe. No full ancestry/registration-generation/proxy-provenance proof, ownership-transfer
 hook, automatic role migration or guardian recovery. Routing/zero-owner checks
 fail closed where provided, but helper correctness and pinned ENS implementations
 remain trust assumptions. Every new instance has an isolated EIP-712 domain.

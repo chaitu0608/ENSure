@@ -1,31 +1,37 @@
 # ENSure: completed work and next steps
 
-Snapshot: 2026-11-06, IST. Base: main `02bf352`.
+Snapshot: 2026-11-07. Branch `integrate/complete-remaining` (main `a3b9583` + `shashank` redesign merged).
+[`EXECUTION_PLAN.md`](../EXECUTION_PLAN.md) and [`PRODUCT_AUDIT.md`](PRODUCT_AUDIT.md) hold the full plan and audit.
 
-## Done
+## Done in code, tested locally
 
-- ENSv2 Sepolia project `ensure.eth`, separate prod/preview resolvers; public addresses in `deployments/sepolia.json`.
-- Owner `0xBa3084737A99f3ccB2F384b3AE8f325CF50EfBBe` approved fixture release 4. Promote transaction and historical GREEN evidence are saved in that deployment file and `tools/ensure-sepolia/evidence/owner-promote-result.sepolia.json`.
-- Full verifier checks configured-owner EIP-712 signature and effective resolver contenthash/text write or admin roles. Environment-token holder is informational; hierarchy, active registrations, resource versions, provenance, exclusive writers, and block consistency remain required.
-- MetaMask signing page source + reproducible build; no wallet keys or API tokens in browser code.
-- Root `.env.example` retains every existing key. `setup-server.sh` generates a private local environment and prompts before one-time Sepolia setup transactions.
+- **Safe-capable controller.** `ENSureReleaseController` accepts ERC-1271 approvals from a contract owner (for example a Safe) and keeps the strict EOA path. 5 new ERC-1271 tests plus a cross-language vector test; 66 Foundry tests pass (the opt-in fork test is skipped without an RPC).
+- **One shared v2 protocol module.** `core/src/release-controller.ts` holds the ABI, typed data, proof codec and release-ID derivation. Cross-language vectors are pinned in both Solidity and TypeScript, and the ABI is checked against the compiled contract.
+- **Independent v2 verification.** `core/src/release-verify.ts` checks production records against controller state, recomputes the digest and release ID, and runs the owner signature (EOA or ERC-1271). The web verifier uses it whenever production carries a v2 proof; v1 is unchanged.
+- **Adapters fixed.** The web history, owner Promote page and Arkiv mirror used a controller ABI that did not exist (`manifestCid`, `ownerSafe`, `ReleaseRecovered`). All now use the real v2 ABI. Arkiv validation is a pure function with offline tests.
+- **Owner page v2 flow.** With `releaseController` configured: sign `Promote`/`Rollback`, simulate, then submit to the controller. For a Safe owner, the page prepares the exact digest and calldata for the Safe; it never claims the Safe has acted.
+- **Manifest trust.** Manifests are validated at runtime (exact fields, sorted unique safe paths, hashes, sizes). Manifest bytes fetched for a raw CID (`bafkrei…`) must hash to that CID, so a gateway cannot substitute another manifest.
+- **Server fixes.** The GitHub webhook refuses all deliveries (503) when `GITHUB_WEBHOOK_SECRET` is unset; before, an empty key let anyone forge a signature. A custom-name proof only counts while the proven wallet still owns the name, re-read at project creation and before each protected deploy.
+- **Web verifier hierarchy bug.** It compared `findExactRegistry(ensure.eth)` with the `.eth` registry instead of the project subregistry. This caused the "production hierarchy MISMATCH" seen on the live site. Fixed; the live check now passes.
+- **CI.** `ci.yml` runs Foundry, root and web typechecks, the web build and all unit tests, with no secrets. `publish.yml` publishes a preview only after those pass. The untrusted site build runs in a job without secrets; the publish job only pins the uploaded output.
+- **Web.** Routes are code-split (main chunk 1,094 kB → 781 kB). `/dashboard` (OAuth return) and a real 404 page are now defined routes.
 
-Historical GREEN is not a guarantee of current availability or approval validity. The signed artifact is a test fixture, not a real GitHub build, and approval expires.
+## Needs the owner wallet, keys or infrastructure
 
-## Next, in order
+1. **Republish production with a build pointer.** Live production (release 4) predates `ensure.build`, so the public verifier reports UNAVAILABLE. Preview already has a build manifest. Promote it from `/promote` with the owner wallet. This needs a CORS-enabled IPFS gateway in the browser (`VITE_PINATA_GATEWAY` with access, or `VITE_IPFS_GATEWAYS`): the default Pinata gateway returned 403, and ipfs.io/dweb.link block path fetches by CORS.
+2. **Deploy the controller (owner-approved).** Set `CONTROLLER_BASELINE_SEQUENCE` from live state and run `contracts/script/DeployReleaseController.s.sol` with an external signer. Grant the controller production contenthash and text roles. Set `prod.ensure.eth` `ensure.controller` to the controller address. Then put the address in `deployments/sepolia.json` `releaseController`. Until then the app stays on the v1 direct-owner path.
+3. **Safe rehearsal.** Transfer `ensure.eth` to a Sepolia Safe, or use a Safe-owned test name. Approve one promotion and one rollback through the Safe, then verify publicly.
+4. **GitHub settings.** Create a `preview` environment (reviewers or branch rules) and move `PINATA_JWT`/`CI_PRIVATE_KEY` into it. Set `GITHUB_WEBHOOK_SECRET` on the API server.
+5. **Live drill.** Record publish → preview → approve → verify → tamper → rollback with transaction links (Execution plan Phase 8).
 
-1. Review the exact diff and test results before publication or integration. Do not modify another developer's branch or working changes.
-2. Build `web/` using `docs/CODEX_FRONTEND_PROMPT.md`: Vite, React, TypeScript, Tailwind, viem, wagmi, TanStack Query. Keep the optional Arkiv history adapter behind a feature flag; confirm the current official TS SDK release before installing it.
-3. Implement public Verify first; map GREEN/RED/AMBER to MATCH/MISMATCH/UNAVAILABLE. No wallet needed; no cached/demo GREEN.
-4. Add owner preview review, explicit MetaMask signature + transaction, history, rollback, and preview-only CI revocation. Disable controller-only recovery until deployment is configured.
-5. Agree a real build manifest format. `core/src/manifest.ts`, the ENSv2 fixture envelope, and the controller release-id scheme differ. Add tested adapters rather than silently mixing them; implement UnixFS directory verification before claiming real frontend-build byte verification.
-6. One team member runs platform onboarding using a name the setup wallet already owns; share only `PLATFORM_NAME`, `PLATFORM_REGISTRY`, `PLATFORM_RESOLVER`. These are not the isolated ENSv2 project resolver values. Each developer keeps their own session secret, test wallet, and Pinata token.
-7. Add environment-protected CI: build untrusted source without secrets; pin and update preview in a separate constrained job. Owner/recovery keys never enter CI. Shared Actions secrets require separate approval.
-8. Finish controller tests (the current test file is a stub), deploy only with approval, and prove writer-role isolation. Granting controller roles changes the verifier's exclusive-writer assumptions; update both deliberately with tests.
-9. Record a real build publish → preview → approve → verify → tamper → revoke → rollback/recover drill. Document precisely what the evidence proves.
+## Not verified in this pass
 
-## Hosting and limits
+- Server Docker/Postgres/anvil e2e (`pnpm e2e`): Docker was not running. The new ownership read in `createDeploy` uses the same `findOwner` call the e2e already exercises.
+- Anything that writes to Sepolia, Pinata or Arkiv: nothing was sent.
+- The v2 verifier and Promote page against a deployed controller (none exists). They are covered by unit tests built from real signatures and encoded logs.
 
-The historical default Pinata subdomain cannot serve HTML (ERR_ID:00023). Serve the signing page on localhost, or use a custom domain/static host only after publication approval. Public gateways may be unavailable or rate-limited; report UNAVAILABLE, never MATCH.
+## Still open by design
 
-This branch does not implement a frontend, CI release workflow, controller deployment, server protocol migration, or full UnixFS verifier. No transactions or uploads are executed by installing or testing it.
+- Guardian/recovery: not designed. `RECOVERED` remains in the Arkiv schema for old entries, but no code emits it.
+- Directory-level UnixFS verification of the site root: files are checked individually against the manifest, and a dag-pb root is not reconstructed.
+- Deploy UI (repo import, SSE logs) on top of the existing API (Execution plan Phase 3).
