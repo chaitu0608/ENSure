@@ -147,6 +147,47 @@ contract ReleaseResolverMock is IReleaseResolver {
     }
 }
 
+/// @dev Minimal Safe-shaped contract owner: ERC-1271 over the exact digest, plus pre-approved
+///      hashes (empty signature), and an exec path so the wallet itself is msg.sender.
+contract ERC1271WalletMock {
+    address public immutable signer;
+    uint8 public mode; // 0 = honest, 1 = wrong magic value, 2 = revert
+    mapping(bytes32 => bool) public approved;
+
+    constructor(address signer_) {
+        signer = signer_;
+    }
+
+    function setMode(uint8 mode_) external {
+        mode = mode_;
+    }
+
+    function approveHash(bytes32 hash) external {
+        require(msg.sender == signer, "not signer");
+        approved[hash] = true;
+    }
+
+    function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4) {
+        if (mode == 2) revert("1271 failure");
+        if (mode == 1) return 0xffffffff;
+        if (signature.length == 0) return approved[hash] ? bytes4(0x1626ba7e) : bytes4(0);
+        if (signature.length != 65) return bytes4(0);
+        bytes32 r = bytes32(signature[0:32]);
+        bytes32 s = bytes32(signature[32:64]);
+        uint8 v = uint8(signature[64]);
+        return ecrecover(hash, v, r, s) == signer ? bytes4(0x1626ba7e) : bytes4(0);
+    }
+
+    function exec(address target, bytes calldata data) external returns (bytes memory) {
+        require(msg.sender == signer, "not signer");
+        (bool ok, bytes memory ret) = target.call(data);
+        if (!ok) {
+            assembly { revert(add(ret, 32), mload(ret)) }
+        }
+        return ret;
+    }
+}
+
 contract ENSureReleaseControllerTest {
     ReleaseVm private constant vm = ReleaseVm(address(uint160(uint256(keccak256("hevm cheat code")))));
     uint256 private constant OWNER_KEY = 0xA11CE;
@@ -956,6 +997,141 @@ contract ENSureReleaseControllerTest {
             require(controller.lastSequence() == before_ + 1, "not monotonic");
         }
         require(controller.transitionCount() == steps + 1, "transition count");
+    }
+
+    /// @dev Pinned in core/test/release-controller.test.ts. If either side changes encoding, both fail.
+    function test_crossLanguageVectors() public pure {
+        address target = 0x00000000000000000000000000000000000E05e0;
+        bytes32 domain = _domain(target, 11155111, "2");
+        Controller.Promote memory p = Controller.Promote(
+            keccak256(_ch(1)), BUILD_A, keccak256("manifest-A"), keccak256("commit-A"), 6, bytes32(0), 0, 1_800_000_900
+        );
+        require(
+            _promoteDigest(p, domain) == 0x25e437dde955e69657629c2d37cd0d2a73e2571ea17cc7bf4ff0113b3f1c291a,
+            "promote vector"
+        );
+        bytes32 rh = keccak256(
+            abi.encode(
+                keccak256(
+                    "Rollback(bytes32 targetReleaseId,uint64 sequence,bytes32 expectedCurrentReleaseId,uint256 nonce,uint256 deadline)"
+                ),
+                keccak256("A"),
+                uint64(7),
+                keccak256("B"),
+                uint256(1),
+                uint256(1_800_000_900)
+            )
+        );
+        require(
+            keccak256(abi.encodePacked(hex"1901", domain, rh))
+                == 0x58a30ef7584d6681db10ed0b71af91822bc5ff443e7c436d2dd121431d320440,
+            "rollback vector"
+        );
+        bytes32 projectNode =
+            keccak256(abi.encodePacked(keccak256(abi.encodePacked(bytes32(0), keccak256("eth"))), keccak256("ensure")));
+        require(
+            keccak256(
+                abi.encode(
+                    projectNode,
+                    keccak256(_ch(1)),
+                    keccak256(bytes(BUILD_A)),
+                    keccak256("manifest-A"),
+                    keccak256("commit-A")
+                )
+            ) == 0x4e01ae46fba37f4a0a9bbfd4ab4394ceb7b9d31a033140742aafe8835d8254fe,
+            "release id vector"
+        );
+    }
+
+    // ---- ERC-1271 / Safe-owned project ----
+
+    function _walletOwner() private returns (ERC1271WalletMock wallet) {
+        wallet = new ERC1271WalletMock(owner);
+        helper.configure(address(wallet), address(registry));
+    }
+
+    function _walletProposal(address wallet) private view returns (Controller.Promote memory p) {
+        p = _proposal();
+        p.nonce = controller.nonces(wallet);
+    }
+
+    function _walletPromote(ERC1271WalletMock wallet, Controller.Promote memory p, bytes memory sig) private {
+        vm.prank(owner);
+        wallet.exec(address(controller), abi.encodeCall(Controller.promote, (_ch(1), p, sig)));
+    }
+
+    function test_contractOwnerPromotesThroughERC1271() public {
+        ERC1271WalletMock wallet = _walletOwner();
+        Controller.Promote memory p = _walletProposal(address(wallet));
+        bytes memory sig = _sign(OWNER_KEY, controller.hashPromote(p));
+        _walletPromote(wallet, p, sig);
+        Controller.Release memory r = controller.getRelease(controller.currentReleaseId());
+        require(r.exists && r.approver == address(wallet), "approver is the contract owner");
+        require(controller.nonces(address(wallet)) == 1 && controller.lastSequence() == BASELINE + 1, "state");
+        Controller.Transition memory t = controller.getTransition(0);
+        require(t.authorizer == address(wallet) && t.actionDigest == controller.hashPromote(p), "transition");
+    }
+
+    function test_contractOwnerPreApprovedHashWithEmptySignature() public {
+        ERC1271WalletMock wallet = _walletOwner();
+        Controller.Promote memory p = _walletProposal(address(wallet));
+        bytes32 digest = controller.hashPromote(p);
+        vm.prank(owner);
+        wallet.approveHash(digest);
+        _walletPromote(wallet, p, "");
+        require(controller.lastSequence() == BASELINE + 1, "promoted");
+    }
+
+    function test_contractOwnerRejectsWrongSignerWrongMagicAndRevert() public {
+        ERC1271WalletMock wallet = _walletOwner();
+        Controller.Promote memory p = _walletProposal(address(wallet));
+        bytes memory bad = _sign(CI_KEY, controller.hashPromote(p));
+        vm.expectRevert(Controller.InvalidSignature.selector);
+        _walletPromote(wallet, p, bad);
+        bytes memory good = _sign(OWNER_KEY, controller.hashPromote(p));
+        wallet.setMode(1);
+        vm.expectRevert(Controller.InvalidSignature.selector);
+        _walletPromote(wallet, p, good);
+        wallet.setMode(2);
+        vm.expectRevert(Controller.InvalidSignature.selector);
+        _walletPromote(wallet, p, good);
+        vm.expectRevert(Controller.InvalidSignature.selector);
+        _walletPromote(wallet, p, "");
+        require(controller.transitionCount() == 0, "nothing recorded");
+    }
+
+    function test_contractOwnerSignatureNotAcceptedFromSignerEOA() public {
+        ERC1271WalletMock wallet = _walletOwner();
+        Controller.Promote memory p = _walletProposal(address(wallet));
+        bytes memory sig = _sign(OWNER_KEY, controller.hashPromote(p));
+        _rejected(p, sig, Controller.NotOwner.selector);
+    }
+
+    function test_contractOwnerRollbackThroughERC1271() public {
+        ERC1271WalletMock wallet = _walletOwner();
+        Controller.Promote memory p = _walletProposal(address(wallet));
+        _walletPromote(wallet, p, _sign(OWNER_KEY, controller.hashPromote(p)));
+        bytes32 a = controller.currentReleaseId();
+        _preview(_ch(2), BUILD_B);
+        Controller.Promote memory q = _walletProposal(address(wallet));
+        q.contenthashHash = keccak256(_ch(2));
+        q.buildPointer = BUILD_B;
+        q.manifestDigest = keccak256("manifest-B");
+        q.commitDigest = keccak256("commit-B");
+        bytes memory qsig = _sign(OWNER_KEY, controller.hashPromote(q));
+        vm.prank(owner);
+        wallet.exec(address(controller), abi.encodeCall(Controller.promote, (_ch(2), q, qsig)));
+        Controller.Rollback memory r = Controller.Rollback(
+            a,
+            controller.lastSequence() + 1,
+            controller.currentReleaseId(),
+            controller.nonces(address(wallet)),
+            block.timestamp + 900
+        );
+        bytes memory rsig = _sign(OWNER_KEY, controller.hashRollback(r));
+        vm.prank(owner);
+        wallet.exec(address(controller), abi.encodeCall(Controller.rollback, (r, rsig)));
+        require(controller.currentReleaseId() == a && keccak256(_hash()) == keccak256(_ch(1)), "rolled back");
     }
 
     function _hex(bytes memory value) private pure returns (string memory) {

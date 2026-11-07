@@ -24,7 +24,9 @@ interface IReleaseProfile {
 
 /// @notice Owner-signed, preview-bound releases for prod.ensure.eth on Sepolia.
 /// @dev Unaudited v2 protocol; see docs/RELEASE_CONTROLLER.md. The live project owner
-///      must sign AND submit. There is no publisher, recovery-key or arbitrary-call path.
+///      must sign AND submit. A contract owner such as a Safe signs through ERC-1271 and
+///      submits by executing the call itself. There is no publisher, recovery-key or
+///      arbitrary-call path.
 contract ENSureReleaseController {
     uint256 public constant SEPOLIA_CHAIN_ID = 11155111;
     bytes public constant PROJECT_DNS = hex"06656e737572650365746800";
@@ -42,6 +44,8 @@ contract ENSureReleaseController {
     );
     bytes32 private constant DOMAIN_TYPEHASH =
         keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    /// @dev bytes4(keccak256("isValidSignature(bytes32,bytes)"))
+    bytes4 public constant ERC1271_MAGIC_VALUE = 0x1626ba7e;
     uint256 private constant HALF_ORDER = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0;
 
     struct Promote {
@@ -323,7 +327,15 @@ contract ENSureReleaseController {
         if (expected != currentReleaseId) revert CurrentReleaseMismatch();
     }
 
-    function _checkSignature(address owner, bytes32 digest, bytes calldata signature) private pure {
+    /// @dev Contract owners (for example a Safe) authorize through ERC-1271 against the exact
+    ///      EIP-712 digest; EOAs must provide a canonical 65-byte secp256k1 signature.
+    function _checkSignature(address owner, bytes32 digest, bytes calldata signature) private view {
+        if (owner.code.length != 0) {
+            (bool ok, bytes memory ret) =
+                owner.staticcall(abi.encodeWithSelector(ERC1271_MAGIC_VALUE, digest, signature));
+            if (!ok || ret.length != 32 || bytes32(ret) != bytes32(ERC1271_MAGIC_VALUE)) revert InvalidSignature();
+            return;
+        }
         if (signature.length != 65) revert InvalidSignature();
         bytes32 r;
         bytes32 s;
