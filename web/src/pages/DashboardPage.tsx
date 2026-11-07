@@ -14,7 +14,7 @@ const steps = [
   ["Build", "GitHub Actions", "Build the site from that commit."],
   ["Publish", "Pinata / IPFS", "Pin files and a canonical manifest."],
   ["Preview", "Candidate release", "Inspect before changing production."],
-  ["Approve", "Owner approval", "Current: EOA. Safe integration pending."],
+  ["Approve", "Owner approval", "Owner wallet today; Safe (ERC-1271) via the v2 controller once deployed."],
   ["Promote", "ENSv2 records", "Publish the approved production pointer."],
   ["Verify", "Independent reads", "Compare chain records and file evidence."],
 ];

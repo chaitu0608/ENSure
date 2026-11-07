@@ -3,13 +3,24 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { motion, useReducedMotion } from "framer-motion";
 import { ArrowRight, Check, CheckCircle2, CircleDashed, Clock3, FileCode2, Fingerprint, LoaderCircle, LockKeyhole, RotateCcw, ShieldCheck, Wallet2 } from "lucide-react";
 import { useAccount, useConnect, useWalletClient } from "wagmi";
-import { encodeFunctionData, getAddress, keccak256, parseAbi, toBytes, type Address, type Hex } from "viem";
+import { encodeFunctionData, getAddress, hashTypedData, keccak256, parseAbi, toBytes, type Address, type Hex } from "viem";
 import { sepolia } from "viem/chains";
 import type { Core, Envelope } from "../../../tools/ensure-sepolia/scripts/release-approval";
 import { typedApproval } from "../../../tools/ensure-sepolia/scripts/release-approval";
 import { buildPromotion, resolverAbi } from "../../../tools/ensure-sepolia/scripts/owner-promote-shared";
 import { RESOLVER_ROLES } from "@ensure/core/ens";
-import type { Manifest } from "@ensure/core/manifest";
+import { commitDigest, manifestBytes, manifestDigest, type Manifest } from "@ensure/core/manifest";
+import {
+  isValidBuildPointer,
+  isValidReleaseContenthash,
+  promoteCalldata,
+  releaseControllerAbi,
+  rollbackCalldata,
+  typedPromote,
+  typedRollback,
+  type PromoteAction,
+  type RollbackAction,
+} from "@ensure/core/release-controller";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -22,9 +33,13 @@ import { cidFromPointer } from "@/lib/ipfs";
 import { readCurrentProjectOwner, verifyBuildManifestFiles, verifyProject } from "@/lib/verify";
 import { shortAddress, shortCid } from "@/lib/utils";
 
+type ControllerState = { lastSequence: bigint; currentReleaseId: Hex; paused: boolean };
 type Candidate = {
   snapshotBlock: bigint;
   cid: string;
+  previewContenthash: Hex;
+  buildPointer: string;
+  controller?: ControllerState;
   buildManifestCid: string;
   manifest: Manifest;
   manifestGateway: string;
@@ -33,6 +48,8 @@ type Candidate = {
   releaseNumber: string;
 };
 type ActionReceipt = { title: string; hash: Hex; state: "pending" | "confirmed" };
+type PreparedAction = { to: Address; data: Hex; cid: string; summary: unknown };
+type SafePayload = { digest: Hex; to: Address; data: Hex; typed: unknown };
 
 const steps = ["Review preview", "Sign owner approval", "Confirm transaction"] as const;
 const ROLE_TEXT = RESOLVER_ROLES.SET_TEXT;
@@ -46,14 +63,56 @@ const eacAbi = parseAbi([
   "function hasRootRoles(uint256 roleBitmap,address account) view returns (bool)",
   "function hasRoles(uint256 resource,uint256 roleBitmap,address account) view returns (bool)",
 ]);
-const controllerAbi = parseAbi(["function rollback(bytes32 releaseId)"]);
+const controllerAddress = (deployment.releaseController as Address | null) ?? undefined;
+const APPROVAL_WINDOW_SECONDS = 1800n;
+const stringify = (value: unknown) => JSON.stringify(value, (_key, v) => typeof v === "bigint" ? v.toString() : v, 2);
+
+async function readControllerState(): Promise<ControllerState | undefined> {
+  if (!controllerAddress) return undefined;
+  const read = (functionName: "lastSequence" | "currentReleaseId" | "paused") => publicClient.readContract({ address: controllerAddress, abi: releaseControllerAbi, functionName });
+  const [lastSequence, currentReleaseId, paused] = await Promise.all([read("lastSequence"), read("currentReleaseId"), read("paused")]);
+  return { lastSequence: lastSequence as bigint, currentReleaseId: currentReleaseId as Hex, paused: paused as boolean };
+}
+
+async function controllerNonce(owner: Address): Promise<bigint> {
+  if (!controllerAddress) throw new Error("No release controller is configured.");
+  return await publicClient.readContract({ address: controllerAddress, abi: releaseControllerAbi, functionName: "nonces", args: [owner] }) as bigint;
+}
+
+/** Builds the exact Promote struct the controller will check against live preview and controller state. */
+async function buildControllerPromotion(owner: Address, c: Candidate): Promise<PromoteAction> {
+  const state = await readControllerState();
+  if (!state) throw new Error("No release controller is configured.");
+  if (state.paused) throw new Error("Promotions are paused on the release controller. Unpause it before promoting.");
+  const nonce = await controllerNonce(owner);
+  return {
+    contenthashHash: keccak256(c.previewContenthash),
+    buildPointer: c.buildPointer,
+    manifestDigest: manifestDigest(manifestBytes(c.manifest)),
+    commitDigest: commitDigest(c.manifest.commitSha),
+    sequence: state.lastSequence + 1n,
+    expectedCurrentReleaseId: state.currentReleaseId,
+    nonce,
+    deadline: BigInt(Math.floor(Date.now() / 1000)) + APPROVAL_WINDOW_SECONDS,
+  };
+}
+
+async function ownerIsContract(owner: Address): Promise<boolean> {
+  const code = await publicClient.getCode({ address: owner });
+  return Boolean(code && code !== "0x");
+}
 
 async function loadCandidate(): Promise<Candidate> {
-  const [block, preview, production] = await Promise.all([
+  const [block, preview, production, controller] = await Promise.all([
     publicClient.getBlock(),
     readNameSnapshot(deployment.previewName),
     readNameSnapshot(deployment.prodName),
+    readControllerState(),
   ]);
+  if (controller) {
+    if (!isValidBuildPointer(preview.records["ensure.build"] ?? "")) throw new Error("Preview ensure.build is not a canonical ipfs://bafkrei… or ipfs://bafybei… pointer, so the release controller would reject it.");
+    if (!isValidReleaseContenthash(preview.contenthash)) throw new Error("Preview contenthash is not a CIDv1 raw/dag-pb sha2-256 IPFS hash, so the release controller would reject it.");
+  }
   const buildManifestCid = cidFromPointer(preview.records["ensure.build"] || preview.records["ensure.manifest"]);
   if (!buildManifestCid) throw new Error("Preview has no ensure.build pointer. Publish a preview build before promotion.");
   const checked = await verifyBuildManifestFiles(preview.cid, buildManifestCid);
@@ -61,7 +120,8 @@ async function loadCandidate(): Promise<Candidate> {
   const index = checked.manifest.files.find((file) => file.path === "index.html");
   if (!index) throw new Error("Preview build manifest has no index.html entry.");
   let releaseNumber = BigInt(deployment.minRelease);
-  try {
+  if (controller) releaseNumber = controller.lastSequence + 1n;
+  else try {
     const prior = JSON.parse(production.records["ensure.approval"] ?? "") as Envelope;
     const previous = BigInt(prior.core.release);
     if (previous >= releaseNumber) releaseNumber = previous + 1n;
@@ -71,6 +131,9 @@ async function loadCandidate(): Promise<Candidate> {
   return {
     snapshotBlock: block.number,
     cid: preview.cid,
+    previewContenthash: preview.contenthash,
+    buildPointer: preview.records["ensure.build"] ?? "",
+    controller,
     buildManifestCid,
     manifest: checked.manifest,
     manifestGateway: checked.gateway,
@@ -116,8 +179,9 @@ export function PromotePage() {
   const history = useQuery({ queryKey: ["releases"], queryFn: readReleaseHistory, staleTime: 30_000 });
   const candidate = useQuery({ queryKey: ["promotion-candidate"], queryFn: loadCandidate, staleTime: 15_000 });
   const [step, setStep] = useState(0);
-  const [envelope, setEnvelope] = useState<Envelope>();
-  const [calldata, setCalldata] = useState<Hex>();
+  const [prepared, setPrepared] = useState<PreparedAction>();
+  const [safePayload, setSafePayload] = useState<SafePayload>();
+  const contractOwner = useQuery({ queryKey: ["owner-is-contract", owner.data], queryFn: () => ownerIsContract(owner.data as Address), enabled: Boolean(owner.data) });
   const [busy, setBusy] = useState(false);
   const [ciBusy, setCiBusy] = useState(false);
   const [actionError, setActionError] = useState<string>();
@@ -128,8 +192,8 @@ export function PromotePage() {
 
   const isOwner = Boolean(account.address && owner.data && account.address.toLowerCase() === owner.data.toLowerCase());
   const isSepolia = account.chainId === sepolia.id;
-  const canAct = Boolean(walletClient && isOwner && isSepolia && candidate.data && !deployment.releaseController);
-  const rollbackChoices = (history.data?.rows ?? []).filter((row) => row.kind === "promoted" && row.cid && row.txHash && (row.envelope || (deployment.releaseController && row.release?.startsWith("0x"))));
+  const canAct = Boolean(walletClient && isOwner && isSepolia && candidate.data);
+  const rollbackChoices = (history.data?.rows ?? []).filter((row) => row.kind === "promoted" && row.cid && row.txHash && (controllerAddress ? Boolean(row.releaseId) && row.releaseId !== candidate.data?.controller?.currentReleaseId : Boolean(row.envelope)));
   const selectedRollback = rollbackChoices.find((row) => row.id === selectedReleaseId);
 
   const core = useMemo<Core | undefined>(() => {
@@ -177,6 +241,16 @@ export function PromotePage() {
       if (latestProd.records["ensure.manifest"] !== candidate.data.currentProduction.records["ensure.manifest"] || latestProd.records["ensure.build"] !== candidate.data.currentProduction.records["ensure.build"] || latestProd.cid !== candidate.data.currentProduction.cid) {
         throw new Error("Production changed after the candidate was loaded. Refresh before signing.");
       }
+      if (controllerAddress) {
+        const action = await buildControllerPromotion(currentOwner, candidate.data);
+        const typed = typedPromote(deployment.chainId, controllerAddress, action);
+        const signature = await walletClient.signTypedData({ ...typed, account: account.address });
+        const data = promoteCalldata(candidate.data.previewContenthash, action, signature);
+        await publicClient.call({ account: currentOwner, to: controllerAddress, data });
+        setPrepared({ to: controllerAddress, data, cid: candidate.data.cid, summary: { protocol: "ENSureReleaseController v2", controller: controllerAddress, promote: action, signature } });
+        setStep(2);
+        return;
+      }
       const timestamp = BigInt(Math.floor(Date.now() / 1000));
       const approvalCore: Core = { ...core, approver: getAddress(currentOwner), issuedAt: timestamp.toString(), validUntil: (timestamp + 172800n).toString() };
       const typed = typedApproval(approvalCore);
@@ -184,8 +258,7 @@ export function PromotePage() {
       const signed: Envelope = { core: approvalCore, signature };
       const payload = await promotionCalldata(signed, candidate.data.buildManifestCid);
       await publicClient.call({ account: currentOwner, to: deployment.prodResolver as Address, data: payload.data });
-      setEnvelope(signed);
-      setCalldata(payload.data);
+      setPrepared({ to: deployment.prodResolver as Address, data: payload.data, cid: approvalCore.cid, summary: signed });
       setStep(2);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : String(error));
@@ -195,14 +268,14 @@ export function PromotePage() {
   }
 
   async function sendPromotion() {
-    if (!walletClient || !canAct || !calldata || !envelope || !account.address) return;
+    if (!walletClient || !canAct || !prepared || !account.address) return;
     setActionError(undefined);
     setBusy(true);
     try {
       await checkOwnerStillCurrent();
       const latest = await readNameSnapshot(deployment.previewName);
-      if (latest.cid !== envelope.core.cid) throw new Error("Preview changed after you signed. Refresh and sign the new preview before submitting.");
-      const hash = await walletClient.sendTransaction({ account: account.address, chain: sepolia, to: deployment.prodResolver as Address, data: calldata, value: 0n });
+      if (latest.cid !== prepared.cid) throw new Error("Preview changed after you signed. Refresh and sign the new preview before submitting.");
+      const hash = await walletClient.sendTransaction({ account: account.address, chain: sepolia, to: prepared.to, data: prepared.data, value: 0n });
       setActionReceipt({ title: "Promotion", hash, state: "pending" });
       setStep(3);
       const receipt = await publicClient.waitForTransactionReceipt({ hash, confirmations: 1, timeout: 240_000 });
@@ -257,9 +330,22 @@ export function PromotePage() {
     try {
       const currentOwner = await checkOwnerStillCurrent();
       let hash: Hex;
-      if (deployment.releaseController) {
-        if (!row.release?.startsWith("0x")) throw new Error("This controller release has no on-chain release ID.");
-        hash = await walletClient.writeContract({ address: deployment.releaseController as Address, abi: controllerAbi, functionName: "rollback", args: [row.release as Hex], account: account.address, chain: sepolia });
+      if (controllerAddress) {
+        if (!row.releaseId) throw new Error("This controller release has no on-chain release ID.");
+        const state = await readControllerState();
+        if (!state) throw new Error("No release controller is configured.");
+        if (state.currentReleaseId.toLowerCase() === row.releaseId.toLowerCase()) throw new Error("That release is already live.");
+        const action: RollbackAction = {
+          targetReleaseId: row.releaseId,
+          sequence: state.lastSequence + 1n,
+          expectedCurrentReleaseId: state.currentReleaseId,
+          nonce: await controllerNonce(currentOwner),
+          deadline: BigInt(Math.floor(Date.now() / 1000)) + APPROVAL_WINDOW_SECONDS,
+        };
+        const signature = await walletClient.signTypedData({ ...typedRollback(deployment.chainId, controllerAddress, action), account: account.address });
+        const data = rollbackCalldata(action, signature);
+        await publicClient.call({ account: currentOwner, to: controllerAddress, data });
+        hash = await walletClient.sendTransaction({ account: account.address, chain: sepolia, to: controllerAddress, data, value: 0n });
       } else {
         if (!row.envelope || !row.cid || !row.buildManifestCid) throw new Error("This historical release does not have an event-linked build manifest, so it cannot be safely restored by the direct-owner path.");
         const checked = await verifyBuildManifestFiles(row.cid, row.buildManifestCid);
@@ -296,6 +382,20 @@ export function PromotePage() {
       setActionError(error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function prepareSafePayload() {
+    if (!controllerAddress || !candidate.data || !owner.data) return;
+    setActionError(undefined);
+    try {
+      const action = await buildControllerPromotion(owner.data, candidate.data);
+      const typed = typedPromote(deployment.chainId, controllerAddress, action);
+      // Empty signature: the Safe must first mark this exact digest as signed (SignMessageLib or
+      // Safe{Wallet} message signing), then execute this call from the Safe itself.
+      setSafePayload({ digest: hashTypedData(typed), to: controllerAddress, data: promoteCalldata(candidate.data.previewContenthash, action, "0x"), typed });
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -337,8 +437,8 @@ export function PromotePage() {
 <div className="approval-action-grid">
       <Card className="surface-flat"><CardContent className="p-5 sm:p-6">
         <div className="flex items-center gap-2 text-sm font-semibold text-foreground"><Fingerprint className="size-4 text-muted-foreground" /> Owner signature</div>
-        <p className="mt-2 text-xs leading-5 text-muted-foreground">EIP-712 · ENSure v1 · Sepolia. Signing is free; the resolver write below costs testnet gas.</p>
-        <div className="mt-4 rounded-xl border border-foreground/[0.055] bg-foreground/[0.04] px-3.5 py-3 font-mono text-[10px] leading-5 text-muted-foreground">ReleaseApproval(bytes32 coreHash)<br />Current owner: {owner.data ?? "Loading…"}</div>
+        <p className="mt-2 text-xs leading-5 text-muted-foreground">{controllerAddress ? "EIP-712 · ENSureReleaseController v2 · Sepolia. Signing is free; the controller transaction below costs testnet gas." : "EIP-712 · ENSure v1 · Sepolia. Signing is free; the resolver write below costs testnet gas."}</p>
+        <div className="mt-4 rounded-xl border border-foreground/[0.055] bg-foreground/[0.04] px-3.5 py-3 font-mono text-[10px] leading-5 text-muted-foreground">{controllerAddress ? "Promote(contenthashHash, buildPointer, manifestDigest, commitDigest, sequence, expectedCurrentReleaseId, nonce, deadline)" : "ReleaseApproval(bytes32 coreHash)"}<br />Current owner: {owner.data ?? "Loading…"}{contractOwner.data ? " (contract account)" : ""}</div>
         <div className="mt-4 flex flex-wrap gap-2">
           {!account.isConnected ? <Button variant="secondary" onClick={() => connect({ connector: connectors[0] })} disabled={connecting}><Wallet2 className="size-4" /> {connecting ? "Connecting…" : "Connect wallet"}</Button> : !isSepolia ? <Badge variant="warning">Switch wallet to Sepolia</Badge> : !isOwner ? <Badge variant="danger">Connected wallet is not the current owner</Badge> : <Button onClick={() => void signApproval()} disabled={!canAct || busy || candidate.isLoading}>{busy ? <LoaderCircle className="size-4 animate-spin" /> : <Fingerprint className="size-4" />} Sign release approval</Button>}
           {step >= 2 && <Badge variant="success"><CheckCircle2 className="size-3.5" /> Signature checked and call simulated</Badge>}
@@ -346,7 +446,7 @@ export function PromotePage() {
       </CardContent></Card>
       <Card className="surface-flat"><CardContent className="p-5 sm:p-6">
         <div className="flex items-center gap-2 text-sm font-semibold text-foreground"><ArrowRight className="size-4 text-muted-foreground" /> Production transaction</div>
-        <p className="mt-2 text-xs leading-5 text-muted-foreground">One owner-signed resolver multicall updates the site CID, approval records and ensure.build pointer together.</p>
+        <p className="mt-2 text-xs leading-5 text-muted-foreground">{controllerAddress ? "The controller re-checks the preview, your signature, sequence and nonce, then writes all five production records atomically and reads them back." : "One owner-signed resolver multicall updates the site CID, approval records and ensure.build pointer together."}</p>
         <Button className="mt-4 w-full" variant={step >= 2 ? "default" : "secondary"} onClick={() => void sendPromotion()} disabled={!canAct || step < 2 || busy || Boolean(actionReceipt?.title === "Promotion")}>{busy ? <LoaderCircle className="size-4 animate-spin" /> : <ArrowRight className="size-4" />}{actionReceipt?.title === "Promotion" ? "Promotion transaction sent" : "Send promotion transaction"}</Button>
         {candidate.data && <p className="mt-3 text-[10px] leading-5 text-muted-foreground">Build manifest fetched from {new URL(candidate.data.manifestGateway).host}; all listed file hashes were checked before signing.</p>}
       </CardContent></Card>
@@ -371,9 +471,9 @@ export function PromotePage() {
     </Card>
       </TabsContent><TabsContent value="restore">
 <Card className="surface-flat mt-8">
-      <CardHeader className="border-b border-foreground/[0.055]"><CardTitle>Restore a previous approved build</CardTitle><p className="text-xs leading-5 text-muted-foreground">A direct-owner rollback creates a new, fresh owner approval for the selected historical CID. It never reuses an expired signature.</p></CardHeader>
+      <CardHeader className="border-b border-foreground/[0.055]"><CardTitle>Restore a previous approved build</CardTitle><p className="text-xs leading-5 text-muted-foreground">{controllerAddress ? "A controller rollback signs a fresh Rollback to a release the controller already recorded. It never reuses an old signature." : "A direct-owner rollback creates a new, fresh owner approval for the selected historical CID. It never reuses an expired signature."}</p></CardHeader>
       <CardContent className="flex flex-col gap-3 p-5 sm:flex-row sm:items-center sm:justify-between sm:p-6">
-        <div className="min-w-0 flex-1"><label htmlFor="rollback-release" className="mb-2 block text-[11px] text-muted-foreground">Previous release from production resolver events</label><select id="rollback-release" value={selectedReleaseId} onChange={(event) => setSelectedReleaseId(event.target.value)} className="h-11 w-full rounded-xl border border-foreground/[0.08] bg-input px-3 font-mono text-xs text-muted-foreground outline-none focus:border-foreground/40" disabled={!rollbackChoices.length}><option value="">{rollbackChoices.length ? "Choose a previous approved release" : "No rollback-ready releases found yet"}</option>{rollbackChoices.map((row) => <option key={row.id} value={row.id}>#{row.release ?? row.id.slice(0, 12)} · {row.commit?.slice(0, 10) ?? "unknown commit"} · {row.cid ? shortCid(row.cid) : "no CID"}</option>)}</select>
+        <div className="min-w-0 flex-1"><label htmlFor="rollback-release" className="mb-2 block text-[11px] text-muted-foreground">{controllerAddress ? "Previous release from controller events" : "Previous release from production resolver events"}</label><select id="rollback-release" value={selectedReleaseId} onChange={(event) => setSelectedReleaseId(event.target.value)} className="h-11 w-full rounded-xl border border-foreground/[0.08] bg-input px-3 font-mono text-xs text-muted-foreground outline-none focus:border-foreground/40" disabled={!rollbackChoices.length}><option value="">{rollbackChoices.length ? "Choose a previous approved release" : "No rollback-ready releases found yet"}</option>{rollbackChoices.map((row) => <option key={row.id} value={row.id}>#{row.release ?? row.id.slice(0, 12)} · {row.commit?.slice(0, 10) ?? "unknown commit"} · {row.cid ? shortCid(row.cid) : "no CID"}</option>)}</select>
           {selectedRollback && <p className="mt-2 truncate font-mono text-[10px] text-muted-foreground">CID {selectedRollback.cid} · build manifest {selectedRollback.buildManifestCid ?? "not indexed"}</p>}
         </div>
         <Button variant="secondary" onClick={() => selectedRollback && setRollbackTarget(selectedRollback)} disabled={!selectedRollback || !isOwner || !isSepolia || busy || !walletClient}><RotateCcw className="size-4" /> Roll back</Button>
@@ -385,7 +485,14 @@ export function PromotePage() {
     {actionError && <div role="alert" className="mt-4 rounded-xl border border-foreground/15 bg-foreground/[0.04] p-3.5 text-xs leading-5 text-foreground/80">{actionError}</div>}
     {actionReceipt && <motion.div role="status" aria-live="polite" initial={reduceMotion ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduceMotion ? 0 : .25 }} className="mt-4 rounded-xl border border-foreground/15 bg-foreground/[0.04] p-4 text-xs leading-6 text-foreground/80"><span className="inline-flex items-center gap-2"><LoaderCircle aria-hidden="true" className={`size-3.5 ${actionReceipt.state === "pending" ? "animate-spin" : "text-muted-foreground"}`} /> {actionReceipt.title} · {actionReceipt.state}</span><br /><a className="font-mono text-muted-foreground hover:text-foreground" href={`https://sepolia.etherscan.io/tx/${actionReceipt.hash}`} target="_blank" rel="noreferrer">{actionReceipt.hash}</a></motion.div>}
     {finalState && <motion.div role="status" aria-live="polite" initial={reduceMotion ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduceMotion ? 0 : .25 }} className="mt-4 rounded-xl border border-foreground/15 bg-foreground/[0.04] p-4 text-xs leading-5 text-foreground/80"><CheckCircle2 aria-hidden="true" className="mr-1.5 inline size-4 text-muted-foreground" /> Transaction confirmed. Live re-check: {finalState}</motion.div>}
-    {envelope && <details className="mt-4 rounded-xl border border-foreground/[0.055] bg-foreground/[0.015] p-4 text-[10px] text-muted-foreground"><summary className="cursor-pointer font-medium text-muted-foreground">Review signed EIP-712 release data</summary><pre className="mt-3 overflow-auto whitespace-pre-wrap break-all font-mono leading-5">{JSON.stringify(envelope, null, 2)}</pre></details>}
+    {prepared && <details className="mt-4 rounded-xl border border-foreground/[0.055] bg-foreground/[0.015] p-4 text-[10px] text-muted-foreground"><summary className="cursor-pointer font-medium text-muted-foreground">Review signed EIP-712 release data</summary><pre className="mt-3 overflow-auto whitespace-pre-wrap break-all font-mono leading-5">{stringify(prepared.summary)}</pre></details>}
+    {controllerAddress && contractOwner.data && <section aria-label="Safe owner approval" className="mt-6 rounded-xl border border-foreground/[0.12] bg-foreground/[0.03] p-5 text-xs leading-6 text-foreground/80">
+      <p className="font-semibold text-foreground">The project owner is a contract account (for example a Safe).</p>
+      <p className="mt-1 text-muted-foreground">MetaMask cannot sign for it. Prepare the exact action below, have the Safe mark the digest as signed (Safe message signing or SignMessageLib), then execute the call from the Safe. The controller verifies it through ERC-1271. Nothing is sent from this page.</p>
+      <Button className="mt-3" variant="secondary" onClick={() => void prepareSafePayload()} disabled={!candidate.data}><Fingerprint className="size-4" /> Prepare Safe promotion</Button>
+      {safePayload && <div className="mt-4 space-y-2 break-all font-mono text-[10px] leading-5 text-muted-foreground"><p>EIP-712 digest to approve: {safePayload.digest}</p><p>Safe transaction to: {safePayload.to} · value 0</p><p>Data: {safePayload.data}</p><details><summary className="cursor-pointer">Typed data</summary><pre className="whitespace-pre-wrap">{stringify(safePayload.typed)}</pre></details><p className="font-sans text-[11px]">The deadline is {String(APPROVAL_WINDOW_SECONDS / 60n)} minutes from preparation; if the Safe executes later, prepare again.</p></div>}
+    </section>}
+    {!controllerAddress && contractOwner.data && <p className="mt-5 text-center text-[11px] leading-5 text-foreground/80">The owner is a contract account. The direct v1 path needs an EOA signature; configure the v2 release controller to approve from a Safe.</p>}
     {!deployment.releaseController && <p className="mt-5 text-center text-[10px] leading-5 text-muted-foreground">No release controller is configured. The current owner sends a direct production-resolver multicall through MetaMask; no server key is involved.</p>}
 
     {rollbackTarget && <Dialog open onOpenChange={(open) => { if (!open && !busy) setRollbackTarget(undefined); }}>

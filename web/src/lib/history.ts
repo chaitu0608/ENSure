@@ -1,4 +1,5 @@
 import { parseAbi, parseEventLogs, type Address, type Hex } from "viem";
+import { releaseControllerAbi, type ControllerRelease } from "@ensure/core/release-controller";
 import { decodeContenthash } from "@ensure/core/ens";
 import type { Envelope } from "../../../tools/ensure-sepolia/scripts/release-approval";
 import { bytesCid } from "../../../tools/ensure-sepolia/scripts/owner-promote-shared";
@@ -6,8 +7,11 @@ import { deployment, publicClient } from "./config";
 
 export type ReleaseRow = {
   id: string;
-  kind: "promoted" | "rollback" | "recovered";
+  kind: "promoted" | "rollback";
+  /** Human release number: v1 envelope release, or v2 controller sequence. */
   release?: string;
+  /** v2 controller release ID (bytes32), required for controller rollback. */
+  releaseId?: Hex;
   cid?: string;
   manifestCid?: string;
   buildManifestCid?: string;
@@ -23,12 +27,6 @@ export type ReleaseHistory = { rows: ReleaseRow[]; source: string; note?: string
 
 const eventAbi = parseAbi([
   "event TextUpdated(uint256 indexed recordId,string indexed keyHash,string key,string value)",
-  "event ReleasePromoted(bytes32 indexed releaseId,bytes32 indexed previousReleaseId,address indexed approver,string manifestCid,bytes32 manifestDigest,bytes32 commitDigest)",
-  "event ReleaseRolledBack(bytes32 indexed releaseId,bytes32 indexed fromReleaseId,address indexed caller)",
-  "event ReleaseRecovered(bytes32 indexed releaseId,bytes32 indexed fromReleaseId,address indexed caller,string reason)",
-]);
-const controllerAbi = parseAbi([
-  "function getRelease(bytes32) view returns ((bytes contenthash,string manifestCid,bytes32 manifestDigest,bytes32 commitDigest,bytes32 previousReleaseId,address approver,uint64 approvedAt))",
 ]);
 
 function envelopeFromText(value: string): Envelope | undefined {
@@ -115,30 +113,31 @@ async function resolverEvents(): Promise<ReleaseRow[]> {
 
 async function controllerEvents(): Promise<ReleaseRow[]> {
   if (!deployment.releaseController) return [];
+  const controller = deployment.releaseController as Address;
   const latest = await publicClient.getBlockNumber();
   const start = historyFromBlock();
-  const logs = await scanLogs(deployment.releaseController as Address, start, latest);
-  const parsed = parseEventLogs({ abi: eventAbi, logs, strict: false });
+  const logs = await scanLogs(controller, start, latest);
+  const parsed = parseEventLogs({ abi: releaseControllerAbi, logs, strict: true });
   const rows: ReleaseRow[] = [];
+  const releases = new Map<string, Promise<ControllerRelease>>();
   for (const item of parsed) {
-    if (!("eventName" in item) || !("args" in item) || !item.blockNumber) continue;
-    if (item.eventName !== "ReleasePromoted" && item.eventName !== "ReleaseRolledBack" && item.eventName !== "ReleaseRecovered") continue;
-    const id = String(item.args.releaseId ?? "") as Hex;
-    if (!/^0x[0-9a-f]{64}$/i.test(id)) continue;
-    const [block, release] = await Promise.all([
-      publicClient.getBlock({ blockNumber: item.blockNumber }),
-      publicClient.readContract({ address: deployment.releaseController as Address, abi: controllerAbi, functionName: "getRelease", args: [id] }),
-    ]);
+    if ((item.eventName !== "ReleasePromoted" && item.eventName !== "ReleaseRolledBack") || !item.blockNumber) continue;
+    const id = item.args.releaseId;
+    if (!releases.has(id)) {
+      releases.set(id, publicClient.readContract({ address: controller, abi: releaseControllerAbi, functionName: "getRelease", args: [id] }) as Promise<ControllerRelease>);
+    }
+    const [block, release] = await Promise.all([publicClient.getBlock({ blockNumber: item.blockNumber }), releases.get(id)!]);
     let cid: string | undefined;
-    try { cid = decodeContenthash(release.contenthash as Hex); } catch { /* Keep the release visible when old contenthash bytes are malformed. */ }
+    try { cid = decodeContenthash(release.contenthash); } catch { /* Keep the event visible even if its stored bytes cannot be decoded. */ }
     rows.push({
       id: `${item.transactionHash ?? "controller"}-${item.logIndex ?? "0"}`,
-      kind: item.eventName === "ReleaseRecovered" ? "recovered" : item.eventName === "ReleaseRolledBack" ? "rollback" : "promoted",
-      release: id,
+      kind: item.eventName === "ReleaseRolledBack" ? "rollback" : "promoted",
+      release: item.args.sequence.toString(),
+      releaseId: id,
       cid,
-      manifestCid: release.manifestCid,
-      commit: `0x${String(release.commitDigest).slice(2, 14)}…`,
-      approver: release.approver as string,
+      buildManifestCid: pointerCid(release.buildPointer),
+      commit: `${release.commitDigest.slice(0, 14)}… (commit digest)`,
+      approver: item.args.approver,
       timestamp: Number(block.timestamp) * 1000,
       block: item.blockNumber,
       txHash: item.transactionHash,

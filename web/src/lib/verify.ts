@@ -1,6 +1,8 @@
 import { decodeAbiParameters, encodeFunctionData, keccak256, namehash, parseAbi, recoverTypedDataAddress, toBytes, type Address, type Hex } from "viem";
-import { decodeContenthash, dnsEncode, labelId, sameCid } from "@ensure/core/ens";
-import { buildManifest, hashFiles, parseManifest, type Manifest } from "@ensure/core/manifest";
+import { decodeContenthash, dnsEncode, labelId, rawCidMatches, sameCid } from "@ensure/core/ens";
+import { buildManifest, commitDigest, hashFiles, manifestBytes, manifestDigest, parseManifest, type Manifest } from "@ensure/core/manifest";
+import { isControllerProof } from "@ensure/core/release-controller";
+import { ReleaseIntegrityError, verifyControllerState, type ControllerReader, type ControllerVerification } from "@ensure/core/release-verify";
 import { B } from "../../../tools/ensure-sepolia/scripts/protocol-abi";
 import { jcs, typedApproval, type Envelope } from "../../../tools/ensure-sepolia/scripts/release-approval";
 import { bytesCid, resolverAbi as ownerResolverAbi } from "../../../tools/ensure-sepolia/scripts/owner-promote-shared";
@@ -50,10 +52,6 @@ const helper = parseAbi([
 ]);
 const findOwnerAbi = parseAbi(["function findExactOwner(bytes name) view returns (address)"]);
 const rootRegistry = parseAbi(["function getSubregistry(string label) view returns (address)"]);
-const controllerAbi = parseAbi([
-  "function currentReleaseId() view returns (bytes32)",
-  "function getRelease(bytes32) view returns ((bytes contenthash,string manifestCid,bytes32 manifestDigest,bytes32 commitDigest,bytes32 previousReleaseId,address approver,uint64 approvedAt))",
-]);
 const ROLE_SET_TEXT = 1n << 4n;
 const ROLE_SET_CONTENTHASH = 1n << 8n;
 const ROLE_LINK = 1n << 28n;
@@ -63,7 +61,7 @@ const equalAddress = (a: string, b: string) => a.toLowerCase() === b.toLowerCase
 const toIso = (unixSeconds: string) => new Date(Number(unixSeconds) * 1000).toISOString();
 
 type RegistrationState = { status: number; expiry: bigint; latestOwner: Address; tokenId: bigint; resource: bigint };
-export type BuildCheck = { cid: string; manifestCid: string; gateway: string; url: string; manifest: Manifest; fileCount: number };
+export type BuildCheck = { cid: string; manifestCid: string; gateway: string; url: string; manifest: Manifest; fileCount: number; manifestBytesVerified: boolean };
 
 class IntegrityError extends Error {}
 
@@ -156,7 +154,11 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 }
 
 export async function verifyBuildManifestFiles(siteCid: string, manifestCid: string, onProgress?: (complete: number, total: number) => void): Promise<BuildCheck> {
-  const manifestResult = await fetchIpfs(manifestCid);
+  // Raw-codec manifest CIDs (bafkrei…) are checked byte-for-byte; a gateway cannot substitute another manifest.
+  const manifestCheck = rawCidMatches(manifestCid, new Uint8Array());
+  const manifestResult = manifestCheck === "unverifiable"
+    ? await fetchIpfs(manifestCid)
+    : await fetchIpfsMatching(manifestCid, undefined, (bytes) => rawCidMatches(manifestCid, bytes) === "match");
   let parsed: Manifest;
   try { parsed = normalizeManifest(parseManifest(manifestResult.bytes)); }
   catch (error) {
@@ -180,7 +182,7 @@ export async function verifyBuildManifestFiles(siteCid: string, manifestCid: str
     onProgress?.(complete, parsed.files.length);
     return { path: file.path, gateway: match.gateway };
   });
-  return { cid: siteCid, manifestCid, gateway: manifestResult.gateway, url: manifestResult.url, manifest: parsed, fileCount: checkedFiles.length };
+  return { cid: siteCid, manifestCid, gateway: manifestResult.gateway, url: manifestResult.url, manifest: parsed, fileCount: checkedFiles.length, manifestBytesVerified: manifestCheck !== "unverifiable" };
 }
 
 function pointerOrCid(value: string | undefined): string | undefined {
@@ -227,7 +229,9 @@ export async function verifyProject(nameInput: string, onCheck?: (check: Verific
     ]);
     const hierarchyOk = equalAddress(ethForward, deployment.protocol.ethRegistry) && Number(rootEthState.status) === 2 && rootEthState.expiry > block.timestamp &&
       Number(projectState.status) === 2 && projectState.expiry > block.timestamp && projectState.resource.toString() === deployment.projectResource &&
-      equalAddress(parentRegistry, deployment.registry) && equalAddress(exactRegistry, deployment.protocol.ethRegistry);
+      equalAddress(parentRegistry, deployment.registry) &&
+      // findExactRegistry(project) is the project's own subregistry, the same check the CLI verifier and the controller make.
+      equalAddress(exactRegistry, deployment.registry);
     append(checks, "owner", "ENSv2 parent and current owner", hierarchyOk ? "pass" : "fail", hierarchyOk ? `Current parent-name owner: ${projectState.latestOwner}` : "The .eth parent, project registration, resource or parent registry does not match the configured ENSv2 hierarchy", onCheck);
     if (!hierarchyOk) throw new IntegrityError("ENSv2 project registration or ownership context does not match the configured hierarchy");
     const currentOwner = projectState.latestOwner;
@@ -272,8 +276,12 @@ export async function verifyProject(nameInput: string, onCheck?: (check: Verific
     if (!prod.cid) throw new IntegrityError("Production ENS contenthash is empty");
     result.cid = prod.cid;
     result.buildManifestCid = pointerOrCid(prod.buildRecord);
-    result.approvalManifestCid = pointerOrCid(prod.manifestRecord);
-    if (!result.approvalManifestCid || !prod.approvalText) throw new IntegrityError("Production signed approval pointer or inline approval text record is missing");
+    const controllerPath = isControllerProof(prod.approvalText);
+    if (!controllerPath) {
+      result.approvalManifestCid = pointerOrCid(prod.manifestRecord);
+      if (!result.approvalManifestCid || !prod.approvalText) throw new IntegrityError("Production signed approval pointer or inline approval text record is missing");
+    }
+    currentStep = "Production build manifest pointer";
     if (!result.buildManifestCid) {
       append(checks, "build-record", "Production build manifest pointer", "unavailable", "The live ensure.build text record is empty, so full directory verification cannot run yet.", onCheck);
       throw new GatewayUnavailableError("Production ensure.build has no build manifest CID; full directory verification cannot run yet");
@@ -295,49 +303,66 @@ export async function verifyProject(nameInput: string, onCheck?: (check: Verific
     append(checks, "authority", "CI cannot write production", ciBlocked ? "pass" : "fail", ciBlocked ? `CI ${deployment.ci} has no production record-writing or role-admin permissions` : `CI ${deployment.ci} has production writer or role-admin permission`, onCheck);
     if (!ciBlocked) throw new IntegrityError("CI has a production resolver write permission");
 
-    currentStep = "IPFS approval manifest";
-    const approvalPointer = `ipfs://${result.approvalManifestCid}`;
-    const releaseIsPointer = prod.releaseRecord === approvalPointer || prod.releaseRecord === prod.manifestRecord;
-    const isControllerRelease = /^0x[0-9a-f]{64}$/i.test(prod.releaseRecord);
-    if (!releaseIsPointer && !isControllerRelease) throw new IntegrityError("ensure.release does not match the signed approval manifest pointer or a release-controller ID");
-    const approvalResponse = await fetchIpfs(result.approvalManifestCid);
-    const fetchedApprovalCid = await bytesCid(approvalResponse.bytes);
-    if (!sameCid(fetchedApprovalCid, result.approvalManifestCid)) throw new IntegrityError("Fetched approval bytes do not match the ENS approval-manifest CID");
-    const approvalText = new TextDecoder("utf-8", { fatal: true }).decode(approvalResponse.bytes);
-    if (approvalText !== prod.approvalText) throw new IntegrityError("Fetched approval bytes differ from the inline ENS approval record");
-    const envelope = parseApproval(approvalText);
-    append(checks, "approval-cid", "Approval manifest fetched from IPFS", "pass", `Fetched via ${new URL(approvalResponse.gateway).host}; raw bytes match ${result.approvalManifestCid}`, onCheck);
-
-    currentStep = "Owner EIP-712 approval";
-    const core = envelope.core;
-    const contextOk = core.chainId === String(deployment.chainId) && core.name === prodName && core.projectName === projectName &&
-      equalAddress(core.parentRegistry, deployment.protocol.ethRegistry) && equalAddress(core.registry, deployment.registry) &&
-      core.parentResource === projectState.resource.toString() && core.resource === prod.state.resource.toString() &&
-      equalAddress(core.resolver, prod.resolver) && equalAddress(core.approver, currentOwner) && BigInt(core.release) >= BigInt(deployment.minRelease);
-    if (!contextOk) throw new IntegrityError("Signed approval name, resolver, resource, chain, current owner or release checkpoint does not match live ENSv2 state");
-    const recovered = await recoverTypedDataAddress({ ...typedApproval(core), signature: envelope.signature });
-    if (!equalAddress(recovered, currentOwner)) throw new IntegrityError(`EIP-712 signer ${recovered} is not the current ENS parent-name owner ${currentOwner}`);
-    if (BigInt(core.issuedAt) > block.timestamp || BigInt(core.validUntil) <= block.timestamp || BigInt(core.validUntil) <= BigInt(core.issuedAt)) throw new IntegrityError("Owner approval has expired or is not yet valid at the Sepolia snapshot");
-    if (!sameCid(core.cid, prod.cid)) throw new IntegrityError("Production ENS contenthash CID differs from the signed release CID");
-    result.release = core.release;
-    result.commit = core.commit;
-    result.approver = recovered;
-    result.issuedAt = toIso(core.issuedAt);
-    result.gateway = approvalResponse.gateway;
-    result.approvalManifestUrl = approvalResponse.url;
-    append(checks, "approval", "Current owner EIP-712 signature", "pass", `Release ${core.release} signed by current owner ${recovered}; valid until ${toIso(core.validUntil)}`, onCheck);
-    append(checks, "cid", "ENS contenthash matches signed CID", "pass", `Both point to ${prod.cid}`, onCheck);
-
-    if (deployment.releaseController && isControllerRelease) {
-      const [currentId, controllerRelease] = await Promise.all([
-        read<Hex>({ address: deployment.releaseController, abi: controllerAbi, functionName: "currentReleaseId", blockNumber: block.number }),
-        read<{ approver: Address; manifestCid: string }>({ address: deployment.releaseController, abi: controllerAbi, functionName: "getRelease", args: [prod.releaseRecord as Hex], blockNumber: block.number }),
-      ]);
-      const controllerMatch = currentId.toLowerCase() === prod.releaseRecord.toLowerCase() && equalAddress(controllerRelease.approver, recovered) && controllerRelease.manifestCid === prod.manifestRecord;
-      append(checks, "controller", "Controller release matches ENS", controllerMatch ? "pass" : "fail", controllerMatch ? `Current release ID ${currentId}` : "Controller history and production ENS records disagree", onCheck);
-      if (!controllerMatch) throw new IntegrityError("Controller release does not match production ENS records");
+    let expected: { kind: "v1"; buildHash: string; commit: string } | { kind: "v2"; release: ControllerVerification };
+    if (controllerPath) {
+      currentStep = "Release controller v2 proof";
+      if (!deployment.releaseController) throw new IntegrityError("Production carries a v2 controller proof, but no releaseController is configured in deployments/sepolia.json");
+      let controllerResult: ControllerVerification;
+      try {
+        controllerResult = await verifyControllerState(publicClient as unknown as ControllerReader, {
+          controller: deployment.releaseController,
+          chainId: deployment.chainId,
+          projectName,
+          expectedOwner: currentOwner,
+          prodResolver: prod.resolver,
+          previewResolver: preview.resolver,
+          records: { contenthash: prod.contenthash, release: prod.releaseRecord, manifest: prod.manifestRecord, approval: prod.approvalText, build: prod.buildRecord },
+          blockNumber: block.number,
+        });
+      } catch (error) {
+        if (error instanceof ReleaseIntegrityError) throw new IntegrityError(error.message);
+        throw error;
+      }
+      result.release = controllerResult.sequence.toString();
+      result.approver = controllerResult.approver;
+      result.issuedAt = toIso(controllerResult.transitionTimestamp.toString());
+      append(checks, "controller", "Controller release matches ENS", "pass", `Release ${controllerResult.releaseId} (${controllerResult.action}, sequence ${controllerResult.sequence}) recorded by ${deployment.releaseController}`, onCheck);
+      append(checks, "approval", "Current owner v2 approval", "pass", `${controllerResult.signatureKind === "erc1271" ? "Contract owner (ERC-1271, e.g. Safe)" : "Owner EOA"} ${controllerResult.approver} authorized this exact EIP-712 action`, onCheck);
+      expected = { kind: "v2", release: controllerResult };
     } else {
-      append(checks, "controller", "Release controller", "info", "No release-controller ID is set on the live approval path; direct owner approval is checked", onCheck);
+      currentStep = "IPFS approval manifest";
+      const approvalPointer = `ipfs://${result.approvalManifestCid!}`;
+      const releaseIsPointer = prod.releaseRecord === approvalPointer || prod.releaseRecord === prod.manifestRecord;
+      if (!releaseIsPointer) throw new IntegrityError("ensure.release does not match the signed approval manifest pointer");
+      const approvalResponse = await fetchIpfs(result.approvalManifestCid!);
+      const fetchedApprovalCid = await bytesCid(approvalResponse.bytes);
+      if (!sameCid(fetchedApprovalCid, result.approvalManifestCid!)) throw new IntegrityError("Fetched approval bytes do not match the ENS approval-manifest CID");
+      const approvalText = new TextDecoder("utf-8", { fatal: true }).decode(approvalResponse.bytes);
+      if (approvalText !== prod.approvalText) throw new IntegrityError("Fetched approval bytes differ from the inline ENS approval record");
+      const envelope = parseApproval(approvalText);
+      append(checks, "approval-cid", "Approval manifest fetched from IPFS", "pass", `Fetched via ${new URL(approvalResponse.gateway).host}; raw bytes match ${result.approvalManifestCid}`, onCheck);
+
+      currentStep = "Owner EIP-712 approval";
+      const core = envelope.core;
+      const contextOk = core.chainId === String(deployment.chainId) && core.name === prodName && core.projectName === projectName &&
+        equalAddress(core.parentRegistry, deployment.protocol.ethRegistry) && equalAddress(core.registry, deployment.registry) &&
+        core.parentResource === projectState.resource.toString() && core.resource === prod.state.resource.toString() &&
+        equalAddress(core.resolver, prod.resolver) && equalAddress(core.approver, currentOwner) && BigInt(core.release) >= BigInt(deployment.minRelease);
+      if (!contextOk) throw new IntegrityError("Signed approval name, resolver, resource, chain, current owner or release checkpoint does not match live ENSv2 state");
+      const recovered = await recoverTypedDataAddress({ ...typedApproval(core), signature: envelope.signature });
+      if (!equalAddress(recovered, currentOwner)) throw new IntegrityError(`EIP-712 signer ${recovered} is not the current ENS parent-name owner ${currentOwner}`);
+      if (BigInt(core.issuedAt) > block.timestamp || BigInt(core.validUntil) <= block.timestamp || BigInt(core.validUntil) <= BigInt(core.issuedAt)) throw new IntegrityError("Owner approval has expired or is not yet valid at the Sepolia snapshot");
+      if (!sameCid(core.cid, prod.cid)) throw new IntegrityError("Production ENS contenthash CID differs from the signed release CID");
+      result.release = core.release;
+      result.commit = core.commit;
+      result.approver = recovered;
+      result.issuedAt = toIso(core.issuedAt);
+      result.gateway = approvalResponse.gateway;
+      result.approvalManifestUrl = approvalResponse.url;
+      append(checks, "approval", "Current owner EIP-712 signature", "pass", `Release ${core.release} signed by current owner ${recovered}; valid until ${toIso(core.validUntil)}`, onCheck);
+      append(checks, "cid", "ENS contenthash matches signed CID", "pass", `Both point to ${prod.cid}`, onCheck);
+      append(checks, "controller", "Release controller", "info", "Production uses the direct-owner v1 approval path; no controller proof is set", onCheck);
+      expected = { kind: "v1", buildHash: core.buildHash, commit: core.commit };
     }
 
     currentStep = "Production build manifest and site files";
@@ -353,13 +378,19 @@ export async function verifyProject(nameInput: string, onCheck?: (check: Verific
     }
     const index = build.manifest.files.find((file) => file.path === "index.html");
     if (!index) throw new IntegrityError("Build manifest has no index.html file");
-    if (index.sha256.toLowerCase() !== core.buildHash.slice(2).toLowerCase()) throw new IntegrityError("The signed buildHash differs from the manifest's index.html SHA-256");
-    if (build.manifest.commitSha !== core.commit) throw new IntegrityError("The build manifest commit differs from the owner-signed commit");
+    if (expected.kind === "v1") {
+      if (index.sha256.toLowerCase() !== expected.buildHash.slice(2).toLowerCase()) throw new IntegrityError("The signed buildHash differs from the manifest's index.html SHA-256");
+      if (build.manifest.commitSha !== expected.commit) throw new IntegrityError("The build manifest commit differs from the owner-signed commit");
+    } else {
+      if (manifestDigest(manifestBytes(build.manifest)).toLowerCase() !== expected.release.manifestDigest.toLowerCase()) throw new IntegrityError("The build manifest differs from the owner-signed manifest digest");
+      if (commitDigest(build.manifest.commitSha).toLowerCase() !== expected.release.commitDigest.toLowerCase()) throw new IntegrityError("The build manifest commit differs from the owner-signed commit digest");
+      result.commit = build.manifest.commitSha;
+    }
     result.buildManifestCid = build.manifestCid;
     result.gateway = build.gateway;
     result.buildManifestUrl = build.url;
     result.siteUrl = `${build.gateway}/ipfs/${encodeURIComponent(prod.cid)}/`;
-    append(checks, "files", "Build files match manifest", "pass", `${build.fileCount} files fetched from the IPFS CID; every size and SHA-256 matches. index.html also matches the signed buildHash.`, onCheck);
+    append(checks, "files", "Build files match manifest", "pass", `${build.fileCount} files fetched from the IPFS CID; every size and SHA-256 matches. ${expected.kind === "v1" ? "index.html also matches the signed buildHash." : "The manifest digest and commit match the owner-signed controller release."}${build.manifestBytesVerified ? " Manifest bytes match their raw CID." : ""}`, onCheck);
     append(checks, "preview", "Preview remains separately addressable", "info", preview.cid ? `${preview.name} has its own CID ${preview.cid} and build pointer ${preview.buildRecord || "not set"}` : `${preview.name} is not currently published; production verification is independent`, onCheck);
 
     const snapshotHash = block.hash;

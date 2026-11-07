@@ -16,7 +16,7 @@ export function ReleasesPage() {
   const history = useQuery({ queryKey: ["releases"], queryFn: readReleaseHistory, refetchInterval: 60_000 });
   const rows = history.data?.rows ?? [];
   const latest = rows[0];
-  const visible = rows.filter(row => filter === "all" || (filter === "restored" ? row.kind === "rollback" || row.kind === "recovered" : row.kind !== "rollback" && row.kind !== "recovered"));
+  const visible = rows.filter(row => filter === "all" || (filter === "restored" ? row.kind === "rollback" : row.kind !== "rollback"));
   return <div className="history-layout">
     <Reveal><aside className="history-intro">
       <p className="eyebrow">The release trail / Sepolia</p>
@@ -40,9 +40,9 @@ export function ReleasesPage() {
 }
 
 function ReleaseEvent({ row, newest, index }: { row: ReleaseRow; newest: boolean; index: number }) {
-  const restore = row.kind === "rollback" || row.kind === "recovered";
+  const restore = row.kind === "rollback";
   const Icon = restore ? RotateCcw : GitCommitHorizontal;
-  const kind = row.kind === "rollback" ? "Rollback" : row.kind === "recovered" ? "Recovery" : "Published";
+  const kind = row.kind === "rollback" ? "Rollback" : "Published";
   return <AccordionItem value={row.id} className="timeline-event">
     <span className={`timeline-node ${newest ? "timeline-node-latest" : ""}`} aria-hidden="true"><Icon className="size-4" /></span>
     <AccordionTrigger className="timeline-event-trigger"><span className="min-w-0"><span className="mb-3 flex items-center gap-2 text-xs text-muted-foreground"><span className="font-mono">{String(index + 1).padStart(2, "0")}</span><span>·</span>{formatDate(row.timestamp)}{newest && <span className="rounded-full bg-accent/50 px-2.5 py-1 text-[10px] font-medium text-foreground">Latest</span>}</span><span className="block text-2xl font-medium tracking-tight">{row.release && !row.release.startsWith("0x") ? `Release #${row.release}` : kind}</span><span className="mt-2 block font-mono text-xs font-normal text-muted-foreground">{row.cid ? shortCid(row.cid) : "CID not recorded"}</span></span><span className="ml-auto hidden text-xs font-normal text-muted-foreground sm:block">{kind}</span></AccordionTrigger>
