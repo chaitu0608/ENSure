@@ -35,6 +35,14 @@ const toDeploy = (r: any): Deploy => ({
 });
 
 export async function createDeploy(projectId: string, o: { commitSha?: string; dryRun?: boolean } = {}) {
+  const [p] = await sql`SELECT mode, name, user_id FROM projects WHERE id = ${projectId}`;
+  if (p?.mode === "custom") {
+    // Imported lazily: names.ts depends on chain() from this module.
+    const { isVerified } = await import("./names");
+    if (!(await isVerified(p.name, p.user_id))) {
+      throw Object.assign(new Error(`The verified wallet no longer owns ${p.name}. Prove ownership again before deploying.`), { status: 403 });
+    }
+  }
   const [d] = await sql`INSERT INTO deploys (project_id, commit_sha, dry_run) VALUES (${projectId}, ${o.commitSha ?? null}, ${o.dryRun ?? false}) RETURNING *`;
   return toDeploy(d);
 }

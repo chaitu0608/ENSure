@@ -36,6 +36,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     console.error(`Missing env: ${missing.join(", ")}`);
     process.exit(1);
   }
+  if (!process.env.GITHUB_WEBHOOK_SECRET) console.warn("GITHUB_WEBHOOK_SECRET is not set: /github/webhook will refuse every delivery (503).");
   await migrate();
   await startWorker();
   startBot();

@@ -52,6 +52,15 @@ names.post("/custom/verify", requireUser, async (c) => {
   return c.json({ ok: true, name: ch.name, wallet: ch.wallet });
 });
 
-export const isVerified = async (name: string, userId: string) =>
-  (await sql`SELECT 1 FROM name_challenges WHERE name = ${name} AND user_id = ${userId} AND verified_at IS NOT NULL`).length > 0;
+/**
+ * True only if this user proved a wallet for the name AND that wallet still owns it now.
+ * A proof does not survive an ENS transfer: the new owner's state is read fresh every time.
+ */
+export async function isVerified(name: string, userId: string, ownerOf: (name: string) => Promise<string> = (n) => findOwner(chain().public, n)): Promise<boolean> {
+  const rows = await sql`SELECT wallet FROM name_challenges WHERE name = ${name} AND user_id = ${userId} AND verified_at IS NOT NULL`;
+  if (!rows.length) return false;
+  const owner = await ownerOf(name);
+  if (!isAddress(owner) || /^0x0+$/.test(owner)) return false;
+  return rows.some((row) => isAddress(String(row.wallet)) && getAddress(String(row.wallet)) === getAddress(owner));
+}
 

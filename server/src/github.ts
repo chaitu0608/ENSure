@@ -46,7 +46,8 @@ export async function installationToken(owner: string, repo: string): Promise<st
 }
 
 export function validSignature(secret: string, raw: Buffer, header: string | undefined) {
-  if (!header) return false;
+  // An empty key would let anyone compute a valid HMAC, so an unset secret never verifies.
+  if (!secret || !header) return false;
   const want = Buffer.from(`sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`);
   const got = Buffer.from(header);
   return want.length === got.length && timingSafeEqual(want, got);
@@ -70,8 +71,10 @@ github.get("/repos/:owner/:repo/branches", requireUser, async (c) => {
 });
 
 github.post("/webhook", async (c) => {
+  const secret = process.env.GITHUB_WEBHOOK_SECRET ?? "";
+  if (!secret) return c.json({ error: "Webhook is not configured on this server" }, 503);
   const raw = Buffer.from(await c.req.arrayBuffer());
-  if (!validSignature(process.env.GITHUB_WEBHOOK_SECRET ?? "", raw, c.req.header("x-hub-signature-256"))) {
+  if (!validSignature(secret, raw, c.req.header("x-hub-signature-256"))) {
     return c.json({ error: "Invalid signature" }, 401);
   }
   if (c.req.header("x-github-event") !== "push") return c.json({ skipped: true });
@@ -86,6 +89,14 @@ github.post("/webhook", async (c) => {
   if (!/^[0-9a-f]{40}$/.test(sha) || /^0+$/.test(sha)) return c.json({ skipped: true, reason: "no commit" });
   const projects = await sql`SELECT id FROM projects WHERE repo_id = ${String(push.repository?.id)} AND branch = ${branch}`;
   const deploys = [];
-  for (const p of projects) deploys.push(await createDeploy(p.id, { commitSha: sha }));
-  return c.json({ deploys }, 202);
+  const skipped: { projectId: string; reason: string }[] = [];
+  for (const p of projects) {
+    try {
+      deploys.push(await createDeploy(p.id, { commitSha: sha }));
+    } catch (e: any) {
+      if (!e?.status) throw e;
+      skipped.push({ projectId: p.id, reason: e.message });
+    }
+  }
+  return c.json({ deploys, ...(skipped.length ? { skipped } : {}) }, 202);
 });
