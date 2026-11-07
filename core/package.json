@@ -7,7 +7,9 @@
     "./ens": "./src/ens.ts",
     "./setup": "./src/setup.ts",
     "./pipeline": "./src/pipeline.ts",
-    "./api": "./src/api.ts"
+    "./api": "./src/api.ts",
+    "./release-controller": "./src/release-controller.ts",
+    "./release-verify": "./src/release-verify.ts"
   },
   "dependencies": {
     "multiformats": "^13",

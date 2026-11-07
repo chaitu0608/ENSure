@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildManifest, canonicalize, checkPath, commitDigest, hashFiles, manifestBytes, manifestDigest, mimeFor, parseManifest } from "../src/manifest";
+import { buildManifest, canonicalize, checkPath, commitDigest, hashFiles, manifestBytes, manifestDigest, mimeFor, parseManifest, validateManifest } from "../src/manifest";
 
 const sha = "a".repeat(40);
 const enc = (s: string) => new TextEncoder().encode(s);
@@ -56,5 +56,36 @@ describe("manifest", () => {
   it("commit digest is stable and MIME falls back", () => {
     expect(commitDigest(sha)).toMatch(/^0x[0-9a-f]{64}$/);
     expect(mimeFor("a.unknown")).toBe("application/octet-stream");
+  });
+});
+
+describe("validateManifest", () => {
+  const files = hashFiles([{ path: "index.html", bytes: enc("<p>") }]);
+  const good = () => JSON.parse(JSON.stringify(buildManifest({ ...base, files })));
+  it("accepts a built manifest", () => expect(validateManifest(good())).toEqual(good()));
+  it.each([
+    ["extra field", (m: any) => { m.extra = "x"; }],
+    ["missing field", (m: any) => { delete m.workflowRunUrl; }],
+    ["wrong version", (m: any) => { m.schemaVersion = 2; }],
+    ["upper-case commit", (m: any) => { m.commitSha = "A".repeat(40); }],
+    ["empty site CID", (m: any) => { m.siteCid = ""; }],
+    ["numeric tool version", (m: any) => { m.buildTools = { node: 24 }; }],
+    ["no files", (m: any) => { m.files = []; }],
+    ["file extra key", (m: any) => { m.files[0].x = 1; }],
+    ["traversal path", (m: any) => { m.files[0].path = "../index.html"; }],
+    ["negative size", (m: any) => { m.files[0].size = -1; }],
+    ["fractional size", (m: any) => { m.files[0].size = 1.5; }],
+    ["bad hash", (m: any) => { m.files[0].sha256 = "z".repeat(64); }],
+    ["unsorted or duplicate files", (m: any) => { m.files = [m.files[0], m.files[0]]; }],
+    ["array root", (m: any) => m.files],
+  ])("rejects %s", (_label, mutate) => {
+    const m = good();
+    const replaced = mutate(m);
+    expect(() => validateManifest(replaced ?? m)).toThrow();
+  });
+  it("parseManifest enforces the schema on canonical bytes", () => {
+    const m = good();
+    m.files[0].size = -1;
+    expect(() => parseManifest(enc(canonicalize({ ...m, files: [{ ...m.files[0], size: 0 }], siteCid: "" })))).toThrow(/siteCid/);
   });
 });

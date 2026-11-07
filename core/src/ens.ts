@@ -1,5 +1,6 @@
 // ENSv2 addresses, roles, ABIs and encoding. Verified against ensdomains/contracts-v2 @ 07e55a05.
 import { CID } from "multiformats/cid";
+import { sha256 } from "@noble/hashes/sha256";
 import { concat, encodeFunctionData, decodeFunctionResult, hexToBytes, keccak256, namehash, parseAbi, toHex, type Address, type Hex } from "viem";
 import { normalize, packetToBytes } from "viem/ens";
 
@@ -83,6 +84,20 @@ export function decodeContenthash(hex: Hex): string {
 }
 
 export const sameCid = (a: string, b: string) => CID.parse(a).toV1().equals(CID.parse(b).toV1());
+
+const RAW_CODEC = 0x55;
+const SHA2_256 = 0x12;
+/**
+ * Checks fetched bytes against a raw-codec sha2-256 CID (bafkrei…). Returns "unverifiable" for
+ * other codecs (for example dag-pb directories), whose bytes cannot be checked without UnixFS.
+ */
+export function rawCidMatches(cid: string, bytes: Uint8Array): "match" | "mismatch" | "unverifiable" {
+  const parsed = CID.parse(cid).toV1();
+  if (parsed.code !== RAW_CODEC || parsed.multihash.code !== SHA2_256) return "unverifiable";
+  const digest = sha256(bytes);
+  const expected = parsed.multihash.digest;
+  return digest.length === expected.length && digest.every((byte, i) => byte === expected[i]) ? "match" : "mismatch";
+}
 
 /** Writes the site pointer and manifest pointer together. */
 export const publishCalls = (name: string, contenthash: Hex, manifestCid: string): Hex[] => {

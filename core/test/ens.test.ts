@@ -26,3 +26,15 @@ describe("names and roles", () => {
   });
   it("admin role sits 128 bits up", () => expect(withAdmin(1n << 8n)).toBe((1n << 8n) | (1n << 136n)));
 });
+
+describe("rawCidMatches", async () => {
+  const { rawCidMatches } = await import("../src/ens");
+  const { CID } = await import("multiformats/cid");
+  const raw = await import("multiformats/codecs/raw");
+  const { sha256 } = await import("multiformats/hashes/sha2");
+  const bytes = new TextEncoder().encode("manifest");
+  const cid = CID.createV1(raw.code, await sha256.digest(bytes)).toString();
+  it("matches exact bytes", () => expect(rawCidMatches(cid, bytes)).toBe("match"));
+  it("rejects different bytes", () => expect(rawCidMatches(cid, new TextEncoder().encode("manifesT"))).toBe("mismatch"));
+  it("does not claim dag-pb directories", () => expect(rawCidMatches("bafybeiccijbeeqscijbeeqscijbeeqscijbeeqscijbeeqscijbeeqscii", bytes)).toBe("unverifiable"));
+});
